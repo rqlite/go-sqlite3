@@ -3249,13 +3249,19 @@ func TestConnMethodsDuringClose(t *testing.T) {
 	}
 	c := conn.(*SQLiteConn)
 	type values struct {
-		limit      int
-		autoCommit bool
+		limit         int
+		autoCommit    bool
+		authorizerErr error
 	}
 	got := make(chan values, 1)
 	c.RegisterRollbackHook(func() {
+		v := values{
+			limit:         c.GetLimit(SQLITE_LIMIT_LENGTH),
+			autoCommit:    c.AutoCommit(),
+			authorizerErr: c.SetAuthorizerCheck(AuthorizerCheckAttach, true),
+		}
 		select {
-		case got <- values{c.GetLimit(SQLITE_LIMIT_LENGTH), c.AutoCommit()}:
+		case got <- v:
 		default:
 		}
 	})
@@ -3279,6 +3285,9 @@ func TestConnMethodsDuringClose(t *testing.T) {
 		}
 		if v.autoCommit {
 			t.Error("AutoCommit() = true during Close, want false")
+		}
+		if !errors.Is(v.authorizerErr, errConnClosed) {
+			t.Errorf("SetAuthorizerCheck during Close returned %v, want errConnClosed", v.authorizerErr)
 		}
 	default:
 		t.Error("the rollback hook did not run")
