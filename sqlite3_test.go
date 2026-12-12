@@ -3200,6 +3200,10 @@ func TestConnMethodsAfterClose(t *testing.T) {
 			{"SetFileControlInt64", func() error {
 				return conn.SetFileControlInt64("", SQLITE_FCNTL_CHUNK_SIZE, 4096)
 			}},
+			{"WALCheckpoint", func() error {
+				_, _, _, err := conn.WALCheckpoint("main", CheckpointTruncate)
+				return err
+			}},
 		}
 		for _, tc := range cases {
 			if err := tc.call(); !errors.Is(err, errConnClosed) {
