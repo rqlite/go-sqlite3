@@ -627,11 +627,13 @@ type SQLiteConn struct {
 	txlock          string
 	funcs           []*functionInfo
 	aggregators     []*aggInfo
-	// authorizerMu guards authorizerHandle. It is deliberately not c.mu:
-	// sqlite3_set_authorizer takes db->mutex, while the cancellation path
-	// takes c.mu, so holding c.mu here would invert the lock order.
-	authorizerMu     sync.Mutex
-	authorizerHandle unsafe.Pointer
+	// authorizerMu serializes authorizer changes with each other and Close.
+	// Keep c.mu free during sqlite3_set_authorizer for cancellation and
+	// callbacks running under SQLite's connection mutex.
+	authorizerMu        sync.Mutex
+	authorizerHandle    unsafe.Pointer
+	hasAuthorizerChecks bool
+	authorizerChecks    uintptr
 	// Prepared-statement cache. The slice is allocated at Open with a
 	// fixed capacity equal to the configured cache size; cap bounds the
 	// cache, len is the live count, and entries are ordered LRU-first
@@ -939,7 +941,8 @@ func (c *SQLiteConn) RegisterUpdateHook(callback func(int, string, string, int64
 	}
 }
 
-// RegisterAuthorizer sets the authorizer for connection.
+// RegisterAuthorizer sets the authorizer for the connection, replacing any
+// authorizer installed by RegisterAuthorizerChecks or RegisterAttachAuthorizer.
 //
 // The parameters to the callback are the operation (one of the constants
 // SQLITE_INSERT, SQLITE_DELETE, or SQLITE_UPDATE), and 1 to 3 arguments,
@@ -948,10 +951,9 @@ func (c *SQLiteConn) RegisterUpdateHook(callback func(int, string, string, int64
 //
 // The call is a no-op once the connection has been closed.
 func (c *SQLiteConn) RegisterAuthorizer(callback func(int, string, string, string) int) {
-	if !c.dbConnOpen() {
+	if !c.lockAuthorizer() {
 		return
 	}
-	c.authorizerMu.Lock()
 	defer c.authorizerMu.Unlock()
 
 	var handle unsafe.Pointer
@@ -967,6 +969,21 @@ func (c *SQLiteConn) RegisterAuthorizer(callback func(int, string, string, strin
 	// SQLite no longer uses the previous callback after replacing it.
 	deleteHandle(c.authorizerHandle)
 	c.authorizerHandle = handle
+	c.hasAuthorizerChecks = false
+}
+
+// lockAuthorizer returns with authorizerMu held if the connection is open.
+func (c *SQLiteConn) lockAuthorizer() bool {
+	// Close can invoke SQLite callbacks while it holds authorizerMu.
+	if c == nil || c.closing.Load() {
+		return false
+	}
+	c.authorizerMu.Lock()
+	if c.db == nil {
+		c.authorizerMu.Unlock()
+		return false
+	}
+	return true
 }
 
 // RegisterFunc makes a Go function available as a SQLite function.
@@ -2214,6 +2231,8 @@ func (d *SQLiteDriver) Open(dsn string) (driver.Conn, error) {
 
 // Close the connection.
 func (c *SQLiteConn) Close() error {
+	c.authorizerMu.Lock()
+	defer c.authorizerMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.db == nil {
@@ -2228,10 +2247,8 @@ func (c *SQLiteConn) Close() error {
 		return lastError(c.db)
 	}
 	deleteHandles(c)
-	// Lock order is c.mu -> authorizerMu; RegisterAuthorizer never takes c.mu.
-	c.authorizerMu.Lock()
 	c.authorizerHandle = nil
-	c.authorizerMu.Unlock()
+	c.hasAuthorizerChecks = false
 	c.db = nil
 	return nil
 }
