@@ -7,6 +7,8 @@
 package sqlite3
 
 /*
+#cgo !libsqlite3 CFLAGS: -DSQLITE_ROWID_RANDOM=rqliteRowidRandom
+
 #ifndef USE_LIBSQLITE3
 #include "sqlite3-binding.h"
 #else
@@ -18,15 +20,21 @@ package sqlite3
 // The name the state is attached to the connection under.
 #define SEEDED_RANDOM_NAME "go-sqlite3.seededRandom"
 
-// seededRandom is the state behind the random() and randomblob() overrides
-// on one connection. While seeded, the functions hand out successive bytes of
-// the ChaCha20 keystream (RFC 8439) for the seed, with an all-zero nonce and
-// the block counter starting at 0.
-typedef struct seededRandom {
-  int seeded;             // Nonzero while a seed is set.
+// Each stream starts at block 0 of the ChaCha20 keystream (RFC 8439).
+typedef struct seededRandomStream {
   uint32_t state[16];     // ChaCha20 input: constants, key, counter, nonce.
   unsigned char buf[64];  // The most recent partly-used keystream block.
   int avail;              // Unread bytes, which are at the end of buf.
+} seededRandomStream;
+
+// Keep the streams separate so a ROWID collision cannot change the values
+// returned by random() or randomblob().
+typedef struct seededRandom {
+  int seeded;             // Nonzero while a seed is set.
+  seededRandomStream sql;
+#ifdef SQLITE_ROWID_RANDOM
+  seededRandomStream rowid;
+#endif
 } seededRandom;
 
 #define SR_ROTL32(v, n) (((v) << (n)) | ((v) >> (32 - (n))))
@@ -43,7 +51,7 @@ typedef struct seededRandom {
 // RFC 8439 has a 32-bit counter. Here it carries into the first nonce word,
 // so the stream does not repeat after 256 GiB. Up to that point the output
 // is exactly that of RFC 8439.
-static void seededRandomBlock(seededRandom *s, unsigned char *out) {
+static void seededRandomBlock(seededRandomStream *s, unsigned char *out) {
   uint32_t x[16];
   int i;
   memcpy(x, s->state, sizeof(x));
@@ -72,7 +80,7 @@ static void seededRandomBlock(seededRandom *s, unsigned char *out) {
 // seededRandomFill writes the next n bytes of the keystream to out. Bytes
 // left over from a block are kept for the next call, so the bytes a
 // statement sees do not depend on how its requests are sized.
-static void seededRandomFill(seededRandom *s, unsigned char *out, sqlite3_uint64 n) {
+static void seededRandomFill(seededRandomStream *s, unsigned char *out, sqlite3_uint64 n) {
   while (n > 0) {
     int take;
     if (s->avail == 0) {
@@ -96,23 +104,39 @@ static void seededRandomFill(seededRandom *s, unsigned char *out, sqlite3_uint64
   }
 }
 
-// seededRandomFunc implements random(). While seeded it takes 8 bytes of
-// the keystream as a little-endian integer. Otherwise it does what the
-// built-in does.
+// Read the next eight bytes as a little-endian integer on every platform.
+static sqlite3_int64 seededRandomInt64(seededRandomStream *stream) {
+  unsigned char b[8];
+  sqlite3_uint64 u = 0;
+  int i;
+  seededRandomFill(stream, b, sizeof(b));
+  for (i = 7; i >= 0; i--) {
+    u = (u << 8) | b[i];
+  }
+  return (sqlite3_int64)u;
+}
+
+#ifdef SQLITE_ROWID_RANDOM
+// OP_NewRowid calls this with the connection mutex held. Return zero to
+// use SQLite's PRNG. SQLite masks the candidate and checks for collisions.
+int rqliteRowidRandom(sqlite3 *db, sqlite3_int64 *out) {
+  seededRandom *s = (seededRandom*)sqlite3_get_clientdata(db, SEEDED_RANDOM_NAME);
+  if (s == 0 || !s->seeded) {
+    return 0;
+  }
+  *out = seededRandomInt64(&s->rowid);
+  return 1;
+}
+#endif
+
+// seededRandomFunc implements random().
 static void seededRandomFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
   seededRandom *s = (seededRandom*)sqlite3_user_data(ctx);
   sqlite3_int64 r;
   (void)argc;
   (void)argv;
   if (s->seeded) {
-    unsigned char b[8];
-    sqlite3_uint64 u = 0;
-    int i;
-    seededRandomFill(s, b, sizeof(b));
-    for (i = 7; i >= 0; i--) {
-      u = (u << 8) | b[i];
-    }
-    r = (sqlite3_int64)u;
+    r = seededRandomInt64(&s->sql);
   } else {
     sqlite3_randomness(sizeof(r), &r);
   }
@@ -146,7 +170,7 @@ static void seededRandomBlobFunc(sqlite3_context *ctx, int argc, sqlite3_value *
     return;
   }
   if (s->seeded) {
-    seededRandomFill(s, p, (sqlite3_uint64)n);
+    seededRandomFill(&s->sql, p, (sqlite3_uint64)n);
   } else {
     sqlite3_randomness((int)n, p);
   }
@@ -182,7 +206,7 @@ static int seededRandomRegister(sqlite3 *db) {
   return rc;
 }
 
-// seededRandomSeed restarts the keystream with the 32-byte key, or, if key
+// seededRandomSeed restarts both streams with the 32-byte key, or, if key
 // is NULL, removes the seed. It returns SQLITE_NOTFOUND if the functions
 // have not been registered on db.
 static int seededRandomSeed(sqlite3 *db, const unsigned char *key) {
@@ -197,14 +221,21 @@ static int seededRandomSeed(sqlite3 *db, const unsigned char *key) {
   sqlite3_mutex_enter(mu);
   memset(s, 0, sizeof(seededRandom));
   if (key != 0) {
-    s->state[0] = 0x61707865;  // "expand 32-byte k"
-    s->state[1] = 0x3320646e;
-    s->state[2] = 0x79622d32;
-    s->state[3] = 0x6b206574;
+    uint32_t *state = s->sql.state;
+    state[0] = 0x61707865;  // "expand 32-byte k"
+    state[1] = 0x3320646e;
+    state[2] = 0x79622d32;
+    state[3] = 0x6b206574;
     for (i = 0; i < 8; i++) {
-      s->state[4+i] = (uint32_t)key[4*i] | ((uint32_t)key[4*i+1] << 8) |
-                      ((uint32_t)key[4*i+2] << 16) | ((uint32_t)key[4*i+3] << 24);
+      state[4+i] = (uint32_t)key[4*i] | ((uint32_t)key[4*i+1] << 8) |
+                   ((uint32_t)key[4*i+2] << 16) | ((uint32_t)key[4*i+3] << 24);
     }
+#ifdef SQLITE_ROWID_RANDOM
+    // Keep the SQL nonce all zero. The counter can carry into word 13,
+    // so distinguish the ROWID stream using the last nonce word.
+    s->rowid = s->sql;
+    s->rowid.state[15] = 1;
+#endif
     s->seeded = 1;
   }
   sqlite3_mutex_leave(mu);
@@ -242,6 +273,12 @@ var errSeededRandomNotRegistered = errors.New("seeded random functions are not r
 // a statement therefore return different values. Which call gets which bytes
 // depends on the order in which SQLite evaluates them.
 //
+// With the bundled SQLite, the seed also controls the random ROWIDs SQLite
+// picks when the largest possible ROWID is in use. These come from a separate
+// stream with the same key and nonce words (0, 0, 1). Each candidate, even
+// one that collides, takes eight bytes. AUTOINCREMENT tables still return
+// SQLITE_FULL at the limit. The libsqlite3 build only seeds the SQL functions.
+//
 // The functions are implemented in C, so calling them involves no cgo
 // callback. It is safe to call RegisterSeededRandom more than once on a
 // connection. Doing so keeps any seed, and restores the functions if they
@@ -263,12 +300,10 @@ func (c *SQLiteConn) RegisterSeededRandom() error {
 	return nil
 }
 
-// SeedRandom sets the seed for random() and randomblob() on the connection,
-// and restarts the sequence of values they return. It remains in place until
-// SeedRandom is called again or UnseedRandom is called.
-//
-// A seed should be used for a single statement, and must not be set while a
-// statement is running on the connection.
+// SeedRandom restarts the random() and randomblob() sequence and, with the
+// bundled SQLite, the random ROWID sequence. The seed remains in place across
+// statements until SeedRandom or UnseedRandom is called. Do not change it
+// while a statement is running on the connection.
 func (c *SQLiteConn) SeedRandom(seed [RandomSeedSize]byte) error {
 	if !c.dbConnOpen() {
 		return errConnClosed
@@ -276,8 +311,8 @@ func (c *SQLiteConn) SeedRandom(seed [RandomSeedSize]byte) error {
 	return seededRandomError(C.seededRandomSeed(c.db, (*C.uchar)(unsafe.Pointer(&seed[0]))))
 }
 
-// UnseedRandom removes the seed, returning random() and randomblob() on the
-// connection to real random values.
+// UnseedRandom restores SQLite's randomness for random(), randomblob() and
+// random ROWIDs on the connection.
 func (c *SQLiteConn) UnseedRandom() error {
 	if !c.dbConnOpen() {
 		return errConnClosed
