@@ -103847,7 +103847,13 @@ case OP_NewRowid: {           /* out2 */
                              ** an AUTOINCREMENT table. */
       cnt = 0;
       do{
-        sqlite3_randomness(sizeof(v), &v);
+#ifdef SQLITE_ROWID_RANDOM
+        extern int SQLITE_ROWID_RANDOM(sqlite3*, sqlite3_int64*);
+        if( !SQLITE_ROWID_RANDOM(db, &v) )
+#endif
+        {
+          sqlite3_randomness(sizeof(v), &v);
+        }
         v &= (MAX_ROWID>>1); v++;  /* Ensure that v is greater than zero */
       }while(  ((rc = sqlite3BtreeTableMoveto(pC->uc.pCursor, (u64)v,
                                                  0, &res))==SQLITE_OK)
