@@ -130,6 +130,70 @@ func TestAttachAuthorizer_AllowsEmptyFilename(t *testing.T) {
 	mustExec(t, c, "DETACH DATABASE scratch")
 }
 
+// The authorizer preserves the initial query_only setting on both readers
+// and writers. Even assigning the current value is denied.
+func TestAttachAuthorizer_QueryOnly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "main.db")
+	writer := openAttachAuthorizerConn(t, path)
+	reader := openAttachAuthorizerConn(t, "file:"+path+"?mode=ro&_query_only=1")
+
+	for _, tt := range []struct {
+		name string
+		conn *SQLiteConn
+		want int64
+	}{
+		{"writer", writer, 0},
+		{"reader", reader, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := tt.conn
+			mustRegisterAttachAuthorizer(t, c)
+			for _, query := range []string{
+				"PRAGMA query_only=0",
+				"PRAGMA query_only=1",
+				"PRAGMA QUERY_ONLY(OFF)",
+				`PRAGMA main."QuErY_OnLy" = ON`,
+				"PRAGMA temp.query_only('false')",
+				"PRAGMA query_only=''",
+				"EXPLAIN PRAGMA query_only=0",
+			} {
+				mustBeDenied(t, c, query)
+			}
+			if got := queryRow(t, c, "PRAGMA query_only")[0]; got != tt.want {
+				t.Fatalf("query_only = %v, want %d", got, tt.want)
+			}
+			mustExec(t, c, "PRAGMA busy_timeout=100")
+		})
+	}
+}
+
+// A reader must not be able to disable query_only through Query and then
+// create a temporary view on the same connection.
+func TestAttachAuthorizer_QueryOnlyTempView(t *testing.T) {
+	c := openAttachAuthorizerConn(t, ":memory:?_query_only=1")
+	mustRegisterAttachAuthorizer(t, c)
+
+	rows, err := c.Query("PRAGMA query_only=0;", nil)
+	if rows != nil {
+		rows.Close()
+	}
+	if !errors.Is(err, ErrAuth) {
+		t.Fatalf("PRAGMA query_only=0 returned %v, want ErrAuth", err)
+	}
+
+	rows, err = c.Query("CREATE TEMP VIEW scratch AS SELECT 1", nil)
+	if err == nil {
+		err = rows.Next(nil)
+		rows.Close()
+	}
+	if !errors.Is(err, ErrReadonly) {
+		t.Fatalf("CREATE TEMP VIEW returned %v, want ErrReadonly", err)
+	}
+	if got := queryRow(t, c, "SELECT count(*) FROM sqlite_temp_master WHERE name='scratch'")[0]; got != int64(0) {
+		t.Fatal("temporary view was created")
+	}
+}
+
 func TestAttachAuthorizer_AllowsOtherStatements(t *testing.T) {
 	c := openAttachAuthorizerConn(t, filepath.Join(t.TempDir(), "main.db"))
 	mustRegisterAttachAuthorizer(t, c)

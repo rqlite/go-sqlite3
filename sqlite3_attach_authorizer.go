@@ -14,19 +14,24 @@ package sqlite3
 #endif
 
 // attachAuthorizer is an authorizer callback, as passed to
-// sqlite3_set_authorizer, which denies ATTACH unless the filename is the
-// empty string. Every other action is allowed.
+// sqlite3_set_authorizer, which denies assignments to PRAGMA query_only
+// and denies ATTACH unless the filename is the empty string.
 //
 // For SQLITE_ATTACH arg3 is the filename. It is NULL when the filename is
 // not a string literal (a bound parameter, say, or any other expression), in
 // which case the file to be attached is unknown and so it is denied too.
+//
+// For SQLITE_PRAGMA arg3 is the pragma name and arg4 is NULL for a read.
+// Both name=value and name(value) supply a non-NULL arg4, even for ''.
 static int attachAuthorizer(void *pUserData, int action, const char *arg3,
                             const char *arg4, const char *arg5, const char *arg6) {
   (void)pUserData;
-  (void)arg4;
   (void)arg5;
   (void)arg6;
   if (action == SQLITE_ATTACH && (arg3 == NULL || arg3[0] != '\0'))
+    return SQLITE_DENY;
+  if (action == SQLITE_PRAGMA && arg4 != NULL && arg3 != NULL &&
+      sqlite3_stricmp(arg3, "query_only") == 0)
     return SQLITE_DENY;
   return SQLITE_OK;
 }
@@ -37,9 +42,11 @@ static int setAttachAuthorizer(sqlite3 *db) {
 */
 import "C"
 
-// RegisterAttachAuthorizer sets an authorizer on the connection which denies
-// any ATTACH DATABASE statement, unless the filename is the empty string
-// literal. All other statements are allowed.
+// RegisterAttachAuthorizer denies assignments to PRAGMA query_only and any
+// ATTACH DATABASE statement unless the filename is the empty string literal.
+//
+// Set query_only before registering the authorizer. Reading the setting is
+// allowed, but assigning any value on a reader or writer fails with SQLITE_AUTH.
 //
 // An empty filename attaches a private, temporary on-disk database, and it is
 // also what SQLite itself uses internally to run a plain VACUUM, which
