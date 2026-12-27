@@ -59,9 +59,12 @@ import "C"
 // statement preparation. It is also something RegisterAuthorizer cannot
 // express, as a Go authorizer cannot tell a NULL filename from an empty one.
 //
-// A connection has only one authorizer. This call replaces any authorizer set
-// by RegisterAuthorizer, and a later call to RegisterAuthorizer, including
-// RegisterAuthorizer(nil), replaces this one.
+// SQLite allows one authorizer per connection. This method,
+// [SQLiteConn.RegisterAuthorizer], and [SQLiteConn.RegisterPragmaAuthorizer]
+// replace one another. RegisterAuthorizer(nil) clears the active authorizer.
+//
+// RegisterPragmaAuthorizer enforces the same ATTACH restriction and uses
+// the supplied policy to control access to query_only.
 func (c *SQLiteConn) RegisterAttachAuthorizer() error {
 	if !c.dbConnOpen() {
 		return errConnClosed
