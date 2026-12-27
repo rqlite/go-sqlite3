@@ -939,7 +939,11 @@ func (c *SQLiteConn) RegisterUpdateHook(callback func(int, string, string, int64
 	}
 }
 
-// RegisterAuthorizer sets the authorizer for connection.
+// RegisterAuthorizer sets the authorizer for this connection.
+//
+// SQLite allows one authorizer per connection. This method,
+// [SQLiteConn.RegisterAttachAuthorizer], and [SQLiteConn.RegisterPragmaAuthorizer]
+// replace one another. A nil callback clears the active authorizer.
 //
 // The parameters to the callback are the operation (one of the constants
 // SQLITE_INSERT, SQLITE_DELETE, or SQLITE_UPDATE), and 1 to 3 arguments,
