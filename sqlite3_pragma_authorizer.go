@@ -15,8 +15,8 @@ package sqlite3
 #include <string.h>
 
 typedef struct {
-  const char *name;
-  int readOnly;
+  const char *name; // PRAGMA name, matched case-insensitively without the schema prefix.
+  int readOnly;     // Nonzero permits only the form without an argument. Zero permits all forms.
 } pragmaRule;
 
 typedef struct {
