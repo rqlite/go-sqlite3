@@ -50,33 +50,14 @@ static int pragmaAuthorizer(void *data, int action, const char *name,
   return SQLITE_OK;
 }
 
-// sqlite3_set_authorizer has no destructor. Keep ownership of the current
-// policy on the connection, even if a different authorizer replaces it.
-#define PRAGMA_POLICY_KEY "go-sqlite3.pragmaPolicy"
-
-static void freePragmaPolicy(void *slot) {
-  sqlite3_free(*(pragmaPolicy **)slot);
-  sqlite3_free(slot);
-}
-
-static int setPragmaAuthorizer(sqlite3 *db, const char *names, size_t bytes,
-                               size_t readOnly, size_t count) {
-  pragmaPolicy **slot = sqlite3_get_clientdata(db, PRAGMA_POLICY_KEY);
-  if (!slot) {
-    slot = sqlite3_malloc(sizeof(*slot));
-    if (!slot)
-      return SQLITE_NOMEM;
-    *slot = NULL;
-    int rc = sqlite3_set_clientdata(db, PRAGMA_POLICY_KEY, slot, freePragmaPolicy);
-    if (rc != SQLITE_OK)
-      return rc; // SQLite has already freed the slot.
-  }
-
-  // Copy the rules and all their names into a single immutable allocation.
+// newPragmaPolicy copies count NUL-terminated names into a sorted policy.
+// The first readOnly names permit only the argument-free form.
+static pragmaPolicy *newPragmaPolicy(const char *names, size_t bytes,
+                                     size_t readOnly, size_t count) {
   sqlite3_uint64 size = sizeof(pragmaPolicy) + (sqlite3_uint64)count * sizeof(pragmaRule) + bytes;
   pragmaPolicy *policy = sqlite3_malloc64(size);
   if (!policy)
-    return SQLITE_NOMEM;
+    return NULL;
   policy->count = count;
   if (count) {
     char *name = (char *)&policy->rules[count];
@@ -88,12 +69,34 @@ static int setPragmaAuthorizer(sqlite3 *db, const char *names, size_t bytes,
     }
     qsort(policy->rules, count, sizeof(pragmaRule), comparePragmaRules);
   }
+  return policy;
+}
+
+// sqlite3_set_authorizer has no destructor. Keep ownership of the current
+// policy on the connection, even if a different authorizer replaces it.
+#define PRAGMA_POLICY_KEY "go-sqlite3.pragmaPolicy"
+
+static void freePragmaPolicySlot(void *slot) {
+  sqlite3_free(*(pragmaPolicy **)slot);
+  sqlite3_free(slot);
+}
+
+// setPragmaAuthorizer takes ownership of policy only on success.
+static int setPragmaAuthorizer(sqlite3 *db, pragmaPolicy *policy) {
+  pragmaPolicy **slot = sqlite3_get_clientdata(db, PRAGMA_POLICY_KEY);
+  if (!slot) {
+    slot = sqlite3_malloc(sizeof(*slot));
+    if (!slot)
+      return SQLITE_NOMEM;
+    *slot = NULL;
+    int rc = sqlite3_set_clientdata(db, PRAGMA_POLICY_KEY, slot, freePragmaPolicySlot);
+    if (rc != SQLITE_OK)
+      return rc; // SQLite has already freed the slot.
+  }
 
   int rc = sqlite3_set_authorizer(db, pragmaAuthorizer, policy);
-  if (rc != SQLITE_OK) {
-    sqlite3_free(policy);
+  if (rc != SQLITE_OK)
     return rc;
-  }
   sqlite3_free(*slot);
   *slot = policy;
   return SQLITE_OK;
@@ -139,17 +142,15 @@ func (c *SQLiteConn) RegisterPragmaAuthorizer(policy PragmaPolicy) error {
 	if !c.dbConnOpen() {
 		return errConnClosed
 	}
-	names, err := policy.pragmaNames()
+	compiled, err := policy.compile()
 	if err != nil {
 		return err
 	}
 
 	c.authorizerMu.Lock()
 	defer c.authorizerMu.Unlock()
-	ro := len(policy.ReadOnly)
-	rc := C.setPragmaAuthorizer(c.db, (*C.char)(unsafe.Pointer(unsafe.SliceData(names))),
-		C.size_t(len(names)), C.size_t(ro), C.size_t(ro+len(policy.FullAccess)))
-	if rc != C.SQLITE_OK {
+	if rc := C.setPragmaAuthorizer(c.db, compiled); rc != C.SQLITE_OK {
+		C.sqlite3_free(unsafe.Pointer(compiled))
 		return Error{Code: ErrNo(rc), ExtendedCode: ErrNoExtended(rc)}
 	}
 	deleteHandle(c.authorizerHandle)
@@ -157,9 +158,9 @@ func (c *SQLiteConn) RegisterPragmaAuthorizer(policy PragmaPolicy) error {
 	return nil
 }
 
-// pragmaNames validates the two lists and packs the permitted names as
-// NUL-terminated strings, read-only names first.
-func (p PragmaPolicy) pragmaNames() ([]byte, error) {
+// compile validates the lists and returns a C-owned copy of the policy.
+// The caller must install the policy or free it with sqlite3_free.
+func (p PragmaPolicy) compile() (*C.pragmaPolicy, error) {
 	readOnly := make(map[string]bool, len(p.ReadOnly))
 	for _, name := range p.ReadOnly {
 		readOnly[strings.ToLower(name)] = true
@@ -180,5 +181,11 @@ func (p PragmaPolicy) pragmaNames() ([]byte, error) {
 			names = append(names, 0)
 		}
 	}
-	return names, nil
+	ro := len(p.ReadOnly)
+	policy := C.newPragmaPolicy((*C.char)(unsafe.Pointer(unsafe.SliceData(names))),
+		C.size_t(len(names)), C.size_t(ro), C.size_t(ro+len(p.FullAccess)))
+	if policy == nil {
+		return nil, Error{Code: ErrNomem, ExtendedCode: ErrNoExtended(ErrNomem)}
+	}
+	return policy, nil
 }
