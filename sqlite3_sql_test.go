@@ -345,3 +345,68 @@ func TestStmtReadonly(t *testing.T) {
 		t.Error("insert seen as read-only")
 	}
 }
+
+// Test_StmtColumnCount verifies that result columns can be counted without
+// executing a write, even when RETURNING would produce no rows.
+func Test_StmtColumnCount(t *testing.T) {
+	c := openContextTestConn(t)
+	mustExec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+
+	for _, tt := range []struct {
+		query string
+		want  int
+	}{
+		{`SELECT id, v FROM t WHERE 0`, 2},
+		{`INSERT INTO t(v) VALUES ('RETURNING')`, 0},
+		{`INSERT INTO t(v) VALUES (?) RETURNING *`, 2},
+		{`UPDATE t SET v = 'x' WHERE 0 RETURNING id`, 1},
+		{`DELETE FROM t WHERE 0 RETURNING id, v`, 2},
+		{`-- comment only`, 0},
+	} {
+		t.Run(tt.query, func(t *testing.T) {
+			stmt, err := c.Prepare(tt.query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stmt.Close()
+
+			if got := stmt.(*SQLiteStmt).ColumnCount(); got != tt.want {
+				t.Errorf("ColumnCount() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+	if got := c.TotalChanges(); got != 0 {
+		t.Errorf("inspecting statements changed %d rows, want 0", got)
+	}
+}
+
+// Test_StmtIsExplain verifies that both forms of EXPLAIN are recognized
+// and that the keyword in a comment or string literal is ignored.
+func Test_StmtIsExplain(t *testing.T) {
+	c := openContextTestConn(t)
+	mustExec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+
+	for _, tt := range []struct {
+		query string
+		want  bool
+	}{
+		{`EXPLAIN SELECT * FROM t`, true},
+		{`EXPLAIN QUERY PLAN DELETE FROM t WHERE id = ?`, true},
+		{`DELETE FROM t WHERE id = ?`, false},
+		{`SELECT 'EXPLAIN'`, false},
+		{`/* EXPLAIN */ SELECT * FROM t`, false},
+		{`-- comment only`, false},
+	} {
+		t.Run(tt.query, func(t *testing.T) {
+			stmt, err := c.Prepare(tt.query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stmt.Close()
+
+			if got := stmt.(*SQLiteStmt).IsExplain(); got != tt.want {
+				t.Errorf("IsExplain() = %t, want %t", got, tt.want)
+			}
+		})
+	}
+}

@@ -2980,6 +2980,27 @@ func (s *SQLiteStmt) Readonly() bool {
 	return C.sqlite3_stmt_readonly(s.s) == 1
 }
 
+// ColumnCount returns the number of result columns in the prepared statement
+// without executing it. A statement can have result columns even when it
+// returns no rows, such as an UPDATE with RETURNING that matches no rows.
+//
+// https://sqlite.org/c3ref/column_count.html
+func (s *SQLiteStmt) ColumnCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return int(C.sqlite3_column_count(s.s))
+}
+
+// IsExplain reports whether the prepared statement is an EXPLAIN or
+// EXPLAIN QUERY PLAN statement without executing it.
+//
+// https://sqlite.org/c3ref/stmt_isexplain.html
+func (s *SQLiteStmt) IsExplain() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return C.sqlite3_stmt_isexplain(s.s) != 0
+}
+
 // Close the rows.
 func (rc *SQLiteRows) Close() error {
 	rc.closemu.Lock()
