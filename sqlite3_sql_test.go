@@ -363,10 +363,17 @@ func Test_StmtColumnCount(t *testing.T) {
 		{`DELETE FROM t WHERE 0 RETURNING id, v`, 2},
 		{`-- comment only`, 0},
 	} {
-		stmt := mustPrepareStmt(t, c, tt.query)
-		if got := stmt.ColumnCount(); got != tt.want {
-			t.Errorf("ColumnCount() for %q = %d, want %d", tt.query, got, tt.want)
-		}
+		t.Run(tt.query, func(t *testing.T) {
+			stmt, err := c.Prepare(tt.query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stmt.Close()
+
+			if got := stmt.(*SQLiteStmt).ColumnCount(); got != tt.want {
+				t.Errorf("ColumnCount() = %d, want %d", got, tt.want)
+			}
+		})
 	}
 	if got := c.TotalChanges(); got != 0 {
 		t.Errorf("inspecting statements changed %d rows, want 0", got)
@@ -390,23 +397,16 @@ func Test_StmtIsExplain(t *testing.T) {
 		{`/* EXPLAIN */ SELECT * FROM t`, false},
 		{`-- comment only`, false},
 	} {
-		stmt := mustPrepareStmt(t, c, tt.query)
-		if got := stmt.IsExplain(); got != tt.want {
-			t.Errorf("IsExplain() for %q = %t, want %t", tt.query, got, tt.want)
-		}
-	}
-}
+		t.Run(tt.query, func(t *testing.T) {
+			stmt, err := c.Prepare(tt.query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stmt.Close()
 
-func mustPrepareStmt(t *testing.T, c *SQLiteConn, query string) *SQLiteStmt {
-	t.Helper()
-	stmt, err := c.Prepare(query)
-	if err != nil {
-		t.Fatalf("prepare %q: %v", query, err)
+			if got := stmt.(*SQLiteStmt).IsExplain(); got != tt.want {
+				t.Errorf("IsExplain() = %t, want %t", got, tt.want)
+			}
+		})
 	}
-	t.Cleanup(func() {
-		if err := stmt.Close(); err != nil {
-			t.Errorf("close %q: %v", query, err)
-		}
-	})
-	return stmt.(*SQLiteStmt)
 }
