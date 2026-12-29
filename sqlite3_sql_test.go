@@ -345,3 +345,68 @@ func TestStmtReadonly(t *testing.T) {
 		t.Error("insert seen as read-only")
 	}
 }
+
+// Test_StmtColumnCount verifies that result columns can be counted without
+// executing a write, even when RETURNING would produce no rows.
+func Test_StmtColumnCount(t *testing.T) {
+	c := openContextTestConn(t)
+	mustExec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+
+	for _, tt := range []struct {
+		query string
+		want  int
+	}{
+		{`SELECT id, v FROM t WHERE 0`, 2},
+		{`INSERT INTO t(v) VALUES ('RETURNING')`, 0},
+		{`INSERT INTO t(v) VALUES (?) RETURNING *`, 2},
+		{`UPDATE t SET v = 'x' WHERE 0 RETURNING id`, 1},
+		{`DELETE FROM t WHERE 0 RETURNING id, v`, 2},
+		{`-- comment only`, 0},
+	} {
+		stmt := mustPrepareStmt(t, c, tt.query)
+		if got := stmt.ColumnCount(); got != tt.want {
+			t.Errorf("ColumnCount() for %q = %d, want %d", tt.query, got, tt.want)
+		}
+	}
+	if got := c.TotalChanges(); got != 0 {
+		t.Errorf("inspecting statements changed %d rows, want 0", got)
+	}
+}
+
+// Test_StmtIsExplain verifies that both forms of EXPLAIN are recognized
+// and that the keyword in a comment or string literal is ignored.
+func Test_StmtIsExplain(t *testing.T) {
+	c := openContextTestConn(t)
+	mustExec(t, c, "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+
+	for _, tt := range []struct {
+		query string
+		want  bool
+	}{
+		{`EXPLAIN SELECT * FROM t`, true},
+		{`EXPLAIN QUERY PLAN DELETE FROM t WHERE id = ?`, true},
+		{`DELETE FROM t WHERE id = ?`, false},
+		{`SELECT 'EXPLAIN'`, false},
+		{`/* EXPLAIN */ SELECT * FROM t`, false},
+		{`-- comment only`, false},
+	} {
+		stmt := mustPrepareStmt(t, c, tt.query)
+		if got := stmt.IsExplain(); got != tt.want {
+			t.Errorf("IsExplain() for %q = %t, want %t", tt.query, got, tt.want)
+		}
+	}
+}
+
+func mustPrepareStmt(t *testing.T, c *SQLiteConn, query string) *SQLiteStmt {
+	t.Helper()
+	stmt, err := c.Prepare(query)
+	if err != nil {
+		t.Fatalf("prepare %q: %v", query, err)
+	}
+	t.Cleanup(func() {
+		if err := stmt.Close(); err != nil {
+			t.Errorf("close %q: %v", query, err)
+		}
+	})
+	return stmt.(*SQLiteStmt)
+}
