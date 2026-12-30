@@ -1,4 +1,6 @@
 #ifndef USE_LIBSQLITE3
+/* Keep this fork-specific result code in sync with ErrFullAutoincrement. */
+#define RQLITE_FULL_AUTOINCREMENT (SQLITE_FULL | (0x5251 << 8))
 #if defined(_WIN32) && (!defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600)
 #undef _WIN32_WINNT
 #define _WIN32_WINNT 0x0600
@@ -92499,14 +92501,16 @@ SQLITE_PRIVATE int sqlite3VdbeHalt(Vdbe *p){
 
     /* If eStatementOp is non-zero, then a statement transaction needs to
     ** be committed or rolled back. Call sqlite3VdbeCloseStatementIfNeeded()
-    ** to do so. If this operation returns an error, and the current
-    ** statement error code is SQLITE_OK or SQLITE_CONSTRAINT, then
-    ** promote the current statement error code.
+    ** to do so. A failure here takes precedence over success, a constraint
+    ** violation, or AUTOINCREMENT exhaustion so that callers can detect
+    ** errors during rollback.
     */
     if( eStatementOp ){
       rc = sqlite3VdbeCloseStatementIfNeeded(p, eStatementOp);
       if( rc ){
-        if( p->rc==SQLITE_OK || (p->rc&0xff)==SQLITE_CONSTRAINT ){
+        if( p->rc==SQLITE_OK || (p->rc&0xff)==SQLITE_CONSTRAINT
+         || p->rc==RQLITE_FULL_AUTOINCREMENT
+        ){
           p->rc = rc;
           sqlite3DbFree(db, p->zErrMsg);
           p->zErrMsg = 0;
@@ -103829,7 +103833,8 @@ case OP_NewRowid: {           /* out2 */
       sqlite3VdbeMemIntegerify(pMem);
       assert( (pMem->flags & MEM_Int)!=0 );  /* mem(P3) holds an integer */
       if( pMem->u.i==MAX_ROWID || pC->useRandomRowid ){
-        rc = SQLITE_FULL;   /* IMP: R-17817-00630 */
+        sqlite3VdbeError(p, "AUTOINCREMENT rowid exhausted");
+        rc = RQLITE_FULL_AUTOINCREMENT;   /* IMP: R-17817-00630 */
         goto abort_due_to_error;
       }
       if( v<pMem->u.i+1 ){
