@@ -144,6 +144,10 @@ func (err Error) As(target any) bool {
 	return false
 }
 
+// ErrFullAutoincrement is the extended ErrFull code returned by the bundled
+// SQLite engine when an AUTOINCREMENT column has no larger ROWID available.
+var ErrFullAutoincrement = ErrFull.Extend(0x5251)
+
 // result codes from http://www.sqlite.org/c3ref/c_abort_rollback.html
 var (
 	ErrIoErrRead              = ErrIoErr.Extend(1)
